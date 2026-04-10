@@ -24,17 +24,19 @@
 #include "photodiode.h"
 #include "bme280_handler.h"
 #include "calibration.h"
+#include "pm_estimator.h"
 #include "config.h"
 
 // ── Operating Mode ──────────────────────────────────────────
 enum Mode { NORMAL, CALIBRATE, DEBUG_MODE, TEST_ADC, BASELINE };
-static Mode currentMode = DEBUG_MODE;  // Start in debug for testing
+static Mode currentMode = DEBUG_MODE;
 
 // ── Peripherals ─────────────────────────────────────────────
 static ADC0834       adc;
 static Photodiode    pd[NUM_CHANNELS];
 static BME280Handler bme;
 static Calibration   cal;
+static PMEstimator   pm;
 
 // ── Timing ──────────────────────────────────────────────────
 static unsigned long lastSampleMs = 0;
@@ -42,8 +44,11 @@ static unsigned long sampleCount  = 0;
 
 // ── Forward declarations ────────────────────────────────────
 void handleSerialCommand();
-void outputJSON(float *calibrated, float temp, float hum, float pres);
-void printDiagnostics(uint8_t *raw, float *voltages, float *filtered, float *calibrated);
+void outputJSON(float *calibrated, float pm25, float pm10, int aqi,
+                const char* aqiCat, float temp, float hum, float pres);
+void printDiagnostics(uint8_t *raw, float *voltages, float *filtered,
+                      float *calibrated, float pm25, float pm10,
+                      int aqi, const char* aqiCat);
 void testADC();
 void measureBaseline();
 
@@ -116,6 +121,10 @@ void setup() {
     cal.loadDefaults();
     Serial.println("[OK] Calibration: identity (y = x)");
 
+    // ── PM Estimator ────────────────────────────────────────
+    pm.begin();
+    Serial.println("[OK] PM estimator: physics-based (pre-calibration)");
+
     // ── Print help ──────────────────────────────────────────
     Serial.println();
     Serial.println("Commands:");
@@ -178,17 +187,24 @@ void loop() {
     float hum  = bme.readHumidity();
     float pres = bme.readPressure();
 
-    // ── 5. Output ───────────────────────────────────────────
-    // BME connected flag: 1 = real data, 0 = NaN (Python will fetch from API)
+    // ── 5. Estimate PM2.5 ───────────────────────────────────
+    // Physics-based: uses total scattering + angular ratio + RH
+    float rh_for_pm = bme.isConnected() ? hum : 0.0f;
+    float pm25 = pm.estimate(filtered[0], filtered[1], rh_for_pm, temp);
+    float pm10 = pm.estimatePM10(pm25,
+                    filtered[1] > 0.001f ? filtered[0] / filtered[1] : 1.0f);
+    int aqi = PMEstimator::getAQI(pm25);
+    const char* aqiCat = PMEstimator::getAQICategory(pm25);
+
+    // ── 6. Output ───────────────────────────────────────────
     int bmeOk = bme.isConnected() ? 1 : 0;
 
     switch (currentMode) {
         case NORMAL:
-            outputJSON(calibrated, temp, hum, pres);
+            outputJSON(calibrated, pm25, pm10, aqi, aqiCat, temp, hum, pres);
             break;
 
         case CALIBRATE:
-            // Format: CAL,raw0,raw1,filt0,filt1,temp,hum,pres,bme_ok
             Serial.printf("CAL,%u,%u,%.4f,%.4f,%.2f,%.2f,%.2f,%d\n",
                           raw[0], raw[1],
                           filtered[0], filtered[1],
@@ -199,7 +215,8 @@ void loop() {
             break;
 
         case DEBUG_MODE:
-            printDiagnostics(raw, voltages, filtered, calibrated);
+            printDiagnostics(raw, voltages, filtered, calibrated,
+                             pm25, pm10, aqi, aqiCat);
             break;
 
         default:
@@ -259,9 +276,14 @@ void handleSerialCommand() {
 // =============================================================
 //  JSON output
 // =============================================================
-void outputJSON(float *calibrated, float temp, float hum, float pres) {
-    StaticJsonDocument<256> doc;
+void outputJSON(float *calibrated, float pm25, float pm10, int aqi,
+                const char* aqiCat, float temp, float hum, float pres) {
+    StaticJsonDocument<384> doc;
 
+    doc["pm25"]         = round(pm25 * 10.0) / 10.0;
+    doc["pm10"]         = round(pm10 * 10.0) / 10.0;
+    doc["aqi"]          = aqi;
+    doc["aqi_category"] = aqiCat;
     doc["laser1"]       = round(calibrated[0] * 1000.0) / 1000.0;
     doc["laser2"]       = round(calibrated[1] * 1000.0) / 1000.0;
     doc["temperature"]  = round(temp * 10.0) / 10.0;
@@ -269,7 +291,7 @@ void outputJSON(float *calibrated, float temp, float hum, float pres) {
     doc["pressure"]     = round(pres * 10.0) / 10.0;
     doc["timestamp_ms"] = millis();
 
-    char buf[256];
+    char buf[384];
     serializeJson(doc, buf, sizeof(buf));
     Serial.println(buf);
 }
@@ -277,7 +299,9 @@ void outputJSON(float *calibrated, float temp, float hum, float pres) {
 // =============================================================
 //  Debug diagnostics
 // =============================================================
-void printDiagnostics(uint8_t *raw, float *voltages, float *filtered, float *calibrated) {
+void printDiagnostics(uint8_t *raw, float *voltages, float *filtered,
+                      float *calibrated, float pm25, float pm10,
+                      int aqi, const char* aqiCat) {
     Serial.printf("──── Sample #%lu ─────────────────────────\n", sampleCount);
     for (int i = 0; i < NUM_CHANNELS; i++) {
         Serial.printf("  CH%d: raw=%3u  V=%6.1f mV  filt=%6.1f mV  cal=%.4f\n",
@@ -286,6 +310,21 @@ void printDiagnostics(uint8_t *raw, float *voltages, float *filtered, float *cal
                       filtered[i] * 1000.0f,
                       calibrated[i]);
     }
+
+    // Angular ratio
+    if (filtered[0] > 0.001 && filtered[1] > 0.001) {
+        float ratio = filtered[0] / filtered[1];
+        Serial.printf("  Ratio: %.2f", ratio);
+        if (ratio > 3.0) Serial.print(" (strong forward → coarse)");
+        else if (ratio < 1.5) Serial.print(" (symmetric → fine)");
+        Serial.println();
+    }
+
+    // PM2.5 estimate
+    Serial.printf("  ▸ PM2.5 = %.1f µg/m³  |  PM10 = %.1f µg/m³\n", pm25, pm10);
+    Serial.printf("  ▸ AQI = %d (%s)\n", aqi, aqiCat);
+
+    // Environment
     if (bme.isConnected()) {
         Serial.printf("  BME: T=%.1f°C  RH=%.1f%%  P=%.1f hPa  Td=%.1f°C\n",
                       bme.readTemperature(),
@@ -293,16 +332,7 @@ void printDiagnostics(uint8_t *raw, float *voltages, float *filtered, float *cal
                       bme.readPressure(),
                       bme.readDewPoint());
     } else {
-        Serial.println("  BME: NOT CONNECTED");
-    }
-
-    // Angular ratio (if both channels read non-zero)
-    if (filtered[0] > 0.001 && filtered[1] > 0.001) {
-        float ratio = filtered[0] / filtered[1];
-        Serial.printf("  CH0/CH1 ratio: %.2f", ratio);
-        if (ratio > 3.0) Serial.print(" (strong forward → large particles)");
-        else if (ratio < 1.5) Serial.print(" (weak forward → fine particles)");
-        Serial.println();
+        Serial.println("  BME: NOT CONNECTED (no humidity correction)");
     }
     Serial.println();
 }
